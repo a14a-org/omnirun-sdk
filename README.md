@@ -191,7 +191,7 @@ The SDK resolves configuration in this order:
 
 ## Related
 
-- [Python SDK](https://github.com/a14a-org/omnirun-sdk-python) -- `pip install omnirun`
+- Python SDK -- not published yet. Do not install the PyPI package `omnirun`: it belongs to an unrelated project.
 - [Examples](https://github.com/a14a-org/omnirun-examples) -- 11 practical examples
 - [CLI](https://www.npmjs.com/package/@omnirun/cli) -- `npm install -g @omnirun/cli`
 - [Documentation](https://omnirun.io/docs)
