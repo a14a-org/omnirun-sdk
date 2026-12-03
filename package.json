@@ -1,6 +1,6 @@
 {
   "name": "@omnirun/sdk",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "TypeScript SDK for OmniRun sandboxes",
   "type": "module",
   "main": "./dist/index.js",
