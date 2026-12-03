@@ -57,7 +57,8 @@ export class Contexts {
     }
     const data = await this.client.post<any>(
       `${this.baseUrl}/${contextId}/execute`,
-      { code }
+      { code },
+      { retry: "never" }
     );
     return parseExecutionResult(data);
   }

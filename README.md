@@ -86,6 +86,130 @@ console.log(sbx.e2ee?.serverPublicKey);
 
 See `docs/E2EE-PROTOCOL-SCAFFOLD.md` for protocol details.
 
+## Regions
+
+A sandbox runs in one region. Pass `region` on create; without it the service
+uses its default region (`hel1`). `Sandbox.regions()` lists the regions.
+
+```ts
+const regions = await Sandbox.regions();
+// [{ id: "fsn1", default: false, healthy: true }, { id: "hel1", default: true, healthy: true }]
+
+const sbx = await Sandbox.create("python-3.11", { region: "fsn1" });
+console.log(sbx.region); // "fsn1"
+
+// The single-object form works too:
+const other = await Sandbox.create({ template: "node-20", region: "hel1" });
+```
+
+`sbx.region` is also set by `Sandbox.connect()`, and `region` is part of
+`sbx.getInfo()` and of every entry of `Sandbox.list()`. It is `undefined` on a
+self-hosted service without regions. There is no fallback to another region: a
+full region answers `429 no_capacity`, a region without a healthy node
+`503 no_healthy_node`, and an unknown name `400 unknown_region`.
+
+## Commands
+
+```ts
+const result = await sbx.commands.run("make test", { timeout: 1800 });
+console.log(result.exitCode, result.stdout, result.stderr);
+```
+
+- `exitCode` is the one documented property for the exit code, on command,
+  code and process results. (The service sends it as both `exit_code` and
+  `exitCode`; the SDK reads either.) A non-zero exit of `commands.run()` throws
+  `CommandExitException`, which carries `exitCode`, `stdout` and `stderr`.
+- `timeout` is in seconds (default 60, at most 3600). A blocking
+  `commands.run()` waits for the command for that long plus a 15-second
+  margin, whatever the general `requestTimeout` is. Pass `requestTimeout`
+  (milliseconds) in the run options to set the HTTP timeout of one call
+  yourself. `sbx.runCode(code, language, { requestTimeout })` takes the same
+  option; without it, code runs use the general `requestTimeout` (60 s).
+
+## Errors
+
+API errors are thrown as `SandboxError` (or a subclass: `SandboxNotFoundError`,
+`StreamError`). Branch on `status` and `reason`, never on `message`.
+
+| Property | Meaning |
+|----------|---------|
+| `status` | HTTP status code |
+| `reason` | Stable machine-readable reason, when the service sends one |
+| `detail` | Extra information on some refusals (for example the budget behind `no_capacity`); do not branch on it |
+| `retryAfterSeconds` | The `Retry-After` header as a number of seconds, or `undefined` |
+| `retryable` | `true` when sending the same request again is safe (see [Retries](#retries)) |
+
+```ts
+import { Sandbox, SandboxError } from "@omnirun/sdk";
+
+try {
+  await Sandbox.create("python-3.11", { region: "fsn1" });
+} catch (err) {
+  if (err instanceof SandboxError && err.reason === "no_capacity") {
+    console.log(`region is full, try again in ${err.retryAfterSeconds}s`);
+  } else {
+    throw err;
+  }
+}
+```
+
+Reasons you can expect:
+
+| Status | `reason` | Meaning |
+|--------|----------|---------|
+| 400 | `unknown_region` | The `region` does not exist |
+| 402 | none | The account's credit limit is used up |
+| 403 | `approval_required`, `account_suspended` | The request needs an approved account; the account is suspended |
+| 429 | `no_capacity` | The region cannot take the sandbox right now |
+| 429 | `per_user_sandbox_limit`, `per_user_ram_limit` | Your own sandboxes use your limit: end one first |
+| 429 | `rate_limited`, `create_rate_limited` | Slow down |
+| 502 | `node_connection_lost` | The connection broke while a command or code was running. It may have run: check before running it again |
+| 503 | `node_unavailable`, `no_healthy_node` | The node is restarting or unreachable. Nothing was done; an existing sandbox is not gone, keep its id |
+| 504 | `node_timeout` | The node did not answer in time |
+
+Network failures and request timeouts are not wrapped: they surface as the
+error `fetch` throws (`TypeError`, or a `TimeoutError` `DOMException`).
+
+## Retries
+
+The SDK retries a failed request only when sending it again cannot do
+something twice.
+
+| Request | Retried automatically on | Never retried on |
+|---------|--------------------------|------------------|
+| `GET`, `DELETE` and idempotent POSTs (`setTimeout`, text/batch/binary file writes, `makeDir`, signed URLs) | network errors, 429, 502, 503, 504 | other statuses (400, 401, 403, 404, 500, ...), request timeouts |
+| `Sandbox.create()` (`POST /sandboxes`) | 429 (`no_capacity`, rate limits), 503 `node_unavailable`, 503 `no_healthy_node`: nothing was created | 504 `node_timeout`, 502, 500, a 503 without one of those reasons, network errors, request timeouts: a sandbox may exist |
+| Command and code execution (`commands.run()`, `runCode()`, `contexts.execute()`), `sendStdin()`, PTY input | never | everything, including 502 `node_connection_lost`: the command may have run |
+| Other POSTs (pause, resume, exposures, webhooks, PTY create, rename, ...) | 429, 503 `node_unavailable`, 503 `no_healthy_node` | 502, 504, network errors |
+| Streams (command output, file watch, streamed downloads) | never | everything |
+
+- The wait before a retry is the service's `Retry-After`; without one it is
+  250 ms, doubling per attempt.
+- Bounds: at most 3 attempts per request and at most 30 seconds of waiting in
+  total. A retry whose wait would pass the total is not made; the error is
+  thrown at once.
+- A 429 for your own limit (`per_user_sandbox_limit`, `per_user_ram_limit`) is
+  not retried automatically, because waiting does not help until one of your
+  sandboxes ends. Its `retryable` is still `true`.
+- `error.retryable` follows the same table, so it tells you whether your own
+  retry is safe. After a `504` or a network error on `Sandbox.create()`, look
+  at `Sandbox.list()` before creating again.
+
+Configure or switch off retries per call site:
+
+```ts
+// More patience
+await Sandbox.create("python-3.11", { retry: { maxAttempts: 5, maxTotalWaitMs: 120_000 } });
+
+// No automatic retries at all
+const sbx = await Sandbox.create("python-3.11", { retry: false });
+await Sandbox.connect(sbx.sandboxId, { retry: false });
+```
+
+The setting given to `Sandbox.create()` / `Sandbox.connect()` applies to every
+call made through that sandbox object. `Sandbox.list()`, `Sandbox.regions()`
+and `new LLM({ ... })` take the same `retry` option.
+
 ## Files
 
 ```ts
@@ -165,6 +289,10 @@ console.log(`Remaining: ${usage.remainingCents / 100} USD`);
 | `Sandbox.create(template, opts)` | Create a new sandbox |
 | `Sandbox.connect(sandboxId, opts)` | Connect to an existing sandbox |
 | `Sandbox.list(opts)` | List all sandboxes |
+| `Sandbox.regions(opts)` | List the regions and their health |
+| `sbx.region` | Region the sandbox runs in |
+| `sbx.setTimeout(seconds)` | Move the sandbox's end; returns the timeout that took effect |
+| `sbx.pause()` / `sbx.resume()` | Pause and resume the VM |
 | `sbx.kill()` | Destroy the sandbox |
 
 ### Namespaces
@@ -188,6 +316,10 @@ The SDK resolves configuration in this order:
 1. Explicit options passed to SDK methods
 2. Environment variables: `OMNIRUN_API_URL`, `OMNIRUN_API_KEY`
 3. Default API URL: `https://api.omnirun.io`
+
+Options: `apiKey`, `apiUrl`, `requestTimeout` (milliseconds, default 60000)
+and `retry` (`{ maxAttempts, maxTotalWaitMs }` or `false`, see
+[Retries](#retries)).
 
 ## Related
 

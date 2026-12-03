@@ -15,6 +15,7 @@ import { SandboxError, SandboxNotFoundError } from "./errors.js";
 import { Exposures } from "./exposures.js";
 import type {
   CodeResult,
+  ConnectOptions,
   CreateSandboxOptions,
   CreateExposureOptions,
   ExposureInfo,
@@ -22,6 +23,7 @@ import type {
   ListSandboxOptions,
   MetricsSnapshot,
   NetworkPolicy,
+  RegionInfo,
   SandboxInfo,
 } from "./models.js";
 import { parseMetricsSnapshot, Production } from "./production.js";
@@ -61,6 +63,7 @@ function parseSandboxInfo(s: any): SandboxInfo {
     state: s.state,
     cpuCount: s.cpuCount,
     memoryMB: s.memoryMB,
+    region: s.region || undefined,
   };
 }
 
@@ -135,6 +138,11 @@ export class SandboxPaginator {
 /** Top-level sandbox abstraction covering lifecycle and nested API namespaces. */
 export class Sandbox {
   readonly sandboxId: string;
+  /**
+   * Region the sandbox runs in (e.g. `"hel1"`), as reported by the service.
+   * `undefined` on a service without regions.
+   */
+  readonly region?: string;
   readonly commands: Commands;
   readonly files: Filesystem;
   readonly pty: Pty;
@@ -149,8 +157,9 @@ export class Sandbox {
   private previewDomain: string;
   private keepAliveInterval: ReturnType<typeof setInterval> | null = null;
 
-  private constructor(sandboxId: string, client: HTTPClient, previewDomain?: string) {
+  private constructor(sandboxId: string, client: HTTPClient, previewDomain?: string, region?: string) {
     this.sandboxId = sandboxId;
+    this.region = region || undefined;
     this.client = client;
     this.previewDomain = previewDomain
       || (typeof process !== "undefined" ? process.env.OMNIRUN_PREVIEW_DOMAIN : undefined)
@@ -184,16 +193,34 @@ export class Sandbox {
    * @param opts.e2ee - E2EE bootstrap options or `true` for defaults.
    * @param opts.vaultInject - Inject vault credentials as env vars via `/tmp/.omnirun-env`.
    * @param opts.requestTimeout - HTTP request timeout in milliseconds.
+   * @param opts.region - Region to run in (see {@link Sandbox.regions}). Default: the service's default region.
+   * @param opts.retry - Automatic retry bounds, or `false` to switch retries off.
    * @returns A connected {@link Sandbox} instance.
+   *
+   * The create request is retried automatically only when the service refused
+   * it without creating anything (429, and 503 `node_unavailable` /
+   * `no_healthy_node`). It is never re-sent after a 504 or a network error.
+   *
+   * Both call forms are supported: `Sandbox.create("python-3.11", opts)` and
+   * `Sandbox.create({ template: "python-3.11", ...opts })`.
    */
+  static async create(template?: string, opts?: CreateSandboxOptions): Promise<Sandbox>;
+  static async create(opts: CreateSandboxOptions & { template?: string }): Promise<Sandbox>;
   static async create(
-    template = "python-3.11",
-    opts?: CreateSandboxOptions
+    templateOrOpts?: string | (CreateSandboxOptions & { template?: string }),
+    maybeOpts?: CreateSandboxOptions
   ): Promise<Sandbox> {
+    const opts: CreateSandboxOptions | undefined =
+      templateOrOpts != null && typeof templateOrOpts === "object" ? templateOrOpts : maybeOpts;
+    const template =
+      (templateOrOpts != null && typeof templateOrOpts === "object"
+        ? templateOrOpts.template
+        : templateOrOpts) || "python-3.11";
     const config = resolveConfig({
       apiUrl: opts?.apiUrl,
       apiKey: opts?.apiKey,
       requestTimeout: opts?.requestTimeout,
+      retry: opts?.retry,
     });
     const client = new HTTPClient(config);
 
@@ -211,6 +238,7 @@ export class Sandbox {
       body.e2ee = true;
       body.clientPublicKey = clientPublicKey;
     }
+    if (opts?.region) body.region = opts.region;
     if (opts?.internet) body.internet = true;
     if (opts?.memory != null) body.memoryMB = opts.memory;
     if (opts?.envVars) body.envVars = opts.envVars;
@@ -223,11 +251,12 @@ export class Sandbox {
 
     const data = await client.post<{
       sandboxID: string;
+      region?: string;
       trafficToken?: string;
       serverPublicKey?: string;
       e2ee?: { serverPublicKey?: string };
-    }>("/sandboxes", body);
-    const sandbox = new Sandbox(data.sandboxID, client, opts?.previewDomain);
+    }>("/sandboxes", body, { retry: "refusal" });
+    const sandbox = new Sandbox(data.sandboxID, client, opts?.previewDomain, data.region);
     sandbox.trafficAccessToken = data.trafficToken ?? "";
     if (e2eeOpts?.enabled && clientPublicKey) {
       sandbox.e2ee = {
@@ -274,16 +303,36 @@ export class Sandbox {
    */
   static async connect(
     sandboxId: string,
-    opts?: { apiKey?: string; apiUrl?: string; requestTimeout?: number; previewDomain?: string }
+    opts?: ConnectOptions & { previewDomain?: string }
   ): Promise<Sandbox> {
     const config = resolveConfig(opts);
     const client = new HTTPClient(config);
+    let data: { region?: string } | undefined;
     try {
-      await client.get(`/sandboxes/${sandboxId}`);
+      data = await client.get<{ region?: string }>(`/sandboxes/${sandboxId}`);
     } catch (err) {
       rethrowNotFound(err, sandboxId);
     }
-    return new Sandbox(sandboxId, client, opts?.previewDomain);
+    return new Sandbox(sandboxId, client, opts?.previewDomain, data?.region);
+  }
+
+  /**
+   * List the regions a sandbox can run in (`GET /regions`): which one is the
+   * default and whether each currently accepts new sandboxes. The list is
+   * empty on a service without regions; a single self-hosted node has no
+   * such endpoint and answers 404.
+   *
+   * @param opts - Connection options (apiKey, apiUrl, requestTimeout, retry).
+   */
+  static async regions(opts?: ConnectOptions): Promise<RegionInfo[]> {
+    const client = new HTTPClient(resolveConfig(opts));
+    const data = await client.get<any[]>("/regions");
+    const regions = Array.isArray(data) ? data : [];
+    return regions.map((r) => ({
+      id: String(r.id ?? ""),
+      default: r.default === true,
+      healthy: r.healthy === true,
+    }));
   }
 
   /**
@@ -342,9 +391,16 @@ export class Sandbox {
    *
    * @param timeout - New timeout value in seconds. The sandbox will be killed
    *   after this many seconds of wall-clock time unless the timer is reset again.
+   * @returns The timeout that took effect, which can be lower than requested
+   *   (24-hour cap, or the limit of an account that is not yet approved).
    */
-  async setTimeout(timeout: number): Promise<void> {
-    await this.client.post(`/sandboxes/${this.sandboxId}/timeout`, { timeout });
+  async setTimeout(timeout: number): Promise<number> {
+    const data = await this.client.post<{ timeout?: number }>(
+      `/sandboxes/${this.sandboxId}/timeout`,
+      { timeout },
+      { retry: "idempotent" }
+    );
+    return typeof data?.timeout === "number" ? data.timeout : timeout;
   }
 
   /**
@@ -380,11 +436,21 @@ export class Sandbox {
     return parseFullSandboxInfo(data);
   }
 
-  /** Execute code via the /code endpoint. */
-  async runCode(code: string, language = "python"): Promise<CodeResult> {
+  /**
+   * Execute code via the /code endpoint. Never retried automatically: after a
+   * `502 node_connection_lost` the code may have run.
+   *
+   * @param opts.requestTimeout - HTTP request timeout in milliseconds for this call.
+   */
+  async runCode(
+    code: string,
+    language = "python",
+    opts?: { requestTimeout?: number }
+  ): Promise<CodeResult> {
     const data = await this.client.post<any>(
       `/sandboxes/${this.sandboxId}/code`,
-      { code, language }
+      { code, language },
+      { retry: "never", timeoutMs: opts?.requestTimeout }
     );
     return makeCommandResult(data);
   }
@@ -403,7 +469,8 @@ export class Sandbox {
   async downloadUrl(path: string): Promise<string> {
     const data = await this.client.post<{ url: string }>(
       `/sandboxes/${this.sandboxId}/files/download-url`,
-      { path }
+      { path },
+      { retry: "idempotent" }
     );
     let url = data.url ?? "";
     if (url && !url.startsWith("http")) {
@@ -416,7 +483,8 @@ export class Sandbox {
   async uploadUrl(path: string): Promise<string> {
     const data = await this.client.post<{ url: string }>(
       `/sandboxes/${this.sandboxId}/files/upload-url`,
-      { path }
+      { path },
+      { retry: "idempotent" }
     );
     let url = data.url ?? "";
     if (url && !url.startsWith("http")) {

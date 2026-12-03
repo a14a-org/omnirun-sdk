@@ -30,6 +30,7 @@ export type {
 } from "./llm.js";
 export { WatchHandle } from "./watch-handle.js";
 export { HTTPClient } from "./client.js";
+export type { RetryPolicy, RequestOptions } from "./client.js";
 export {
   generateE2EEKeyPair,
   importE2EEPublicKey,
@@ -38,7 +39,7 @@ export {
   decryptE2EEJSON,
 } from "./e2ee.js";
 export { resolveConfig } from "./config.js";
-export type { ConnectionConfig } from "./config.js";
+export type { ConnectionConfig, RetryOptions } from "./config.js";
 export {
   SandboxError,
   SandboxNotFoundError,
@@ -46,11 +47,14 @@ export {
   StreamError,
   TimeoutError,
 } from "./errors.js";
+export type { SandboxErrorInfo } from "./errors.js";
 export type {
   CommandResult,
   EntryInfo,
   SandboxInfo,
   FullSandboxInfo,
+  RegionInfo,
+  ConnectOptions,
   ExposureInfo,
   ExposureStatus,
   ExposureVisibility,

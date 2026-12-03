@@ -45,7 +45,7 @@ export class PtySession {
   }
 
   async sendStdin(data: string): Promise<void> {
-    await this.client.post(`${this.url}/input`, { data });
+    await this.client.post(`${this.url}/input`, { data }, { retry: "never" });
   }
 
   async resize(cols: number, rows: number): Promise<void> {
