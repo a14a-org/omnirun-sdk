@@ -1,3 +1,4 @@
+import type { RetryOptions } from "./config.js";
 import type { E2EECreateOptions } from "./e2ee.js";
 
 export interface CommandResult {
@@ -25,6 +26,28 @@ export interface SandboxInfo {
   state?: string;
   cpuCount?: number;
   memoryMB?: number;
+  /** Region the sandbox runs in (e.g. `"hel1"`). Only set on a service with regions. */
+  region?: string;
+}
+
+/** A region a sandbox can run in, as listed by `GET /regions`. */
+export interface RegionInfo {
+  /** Region identifier, the value to pass as `region` on create (e.g. `"hel1"`, `"fsn1"`). */
+  id: string;
+  /** `true` for the region used when a create names none. */
+  default: boolean;
+  /** `true` when at least one node of the region accepts new sandboxes. */
+  healthy: boolean;
+}
+
+/** Connection options shared by the static `Sandbox` calls. */
+export interface ConnectOptions {
+  apiKey?: string;
+  apiUrl?: string;
+  /** HTTP request timeout in milliseconds for SDK-to-API calls. */
+  requestTimeout?: number;
+  /** Bounds for automatic retries, or `false` to switch them off. */
+  retry?: RetryOptions | false;
 }
 
 export interface ProcessInfo {
@@ -131,7 +154,13 @@ export interface RefreshExposureOptions {
 
 export interface RunCommandOptions {
   cwd?: string;
+  /** Command timeout in seconds. Default `60`; the service caps it at `3600`. */
   timeout?: number;
+  /**
+   * HTTP request timeout in milliseconds for this call. By default a blocking
+   * command waits for its own `timeout` plus a 15-second margin.
+   */
+  requestTimeout?: number;
   background?: boolean;
   envs?: Record<string, string>;
   user?: string;
@@ -148,6 +177,14 @@ export interface CreateSandboxOptions {
   apiUrl?: string;
   /** HTTP request timeout in milliseconds for SDK-to-API calls. */
   requestTimeout?: number;
+  /** Bounds for automatic retries (`maxAttempts`, `maxTotalWaitMs`), or `false` to switch them off. */
+  retry?: RetryOptions | false;
+  /**
+   * Region to run the sandbox in (e.g. `"hel1"`, `"fsn1"`; see `Sandbox.regions()`).
+   * Without it the sandbox runs in the service's default region. An unknown
+   * region is refused with `400` and reason `unknown_region`.
+   */
+  region?: string;
   /** Enable outbound internet access from the sandbox. Default: `false`. */
   internet?: boolean;
   /** Memory allocation in MB. Requires backend support; currently ignored by the server (memory is derived from the template). */
@@ -177,6 +214,9 @@ export interface CreateSandboxOptions {
 export interface ListSandboxOptions {
   apiKey?: string;
   apiUrl?: string;
+  requestTimeout?: number;
+  /** Bounds for automatic retries, or `false` to switch them off. */
+  retry?: RetryOptions | false;
   limit?: number;
   nextToken?: string;
   state?: string;

@@ -1,14 +1,58 @@
 import type { ConnectionConfig } from "./config.js";
-import { encryptE2EEJSON, decryptE2EEJSON, type EncryptedEnvelope } from "./e2ee.js";
-import { SandboxError, StreamError } from "./errors.js";
+import { DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_RETRY_MAX_TOTAL_WAIT_MS } from "./config.js";
+import { encryptE2EEJSON, decryptE2EEJSON } from "./e2ee.js";
+import { SandboxError, StreamError, type SandboxErrorInfo } from "./errors.js";
 import type { StreamEvent } from "./models.js";
 
-/** Maximum number of total attempts for retryable server errors (1 retry). */
-const MAX_ATTEMPTS = 2;
+/**
+ * When a failed request may be sent again automatically.
+ *
+ * - `"idempotent"`: sending it twice is harmless (GET, DELETE, idempotent
+ *   POSTs). Retried on network errors and on 429/502/503/504.
+ * - `"refusal"`: not idempotent (e.g. `POST /sandboxes`). Retried only when the
+ *   service refused the request without acting on it: 429, and 503 with reason
+ *   `node_unavailable` or `no_healthy_node`. Never on 502/504 or a network
+ *   error, after which the request may have taken effect.
+ * - `"never"`: never retried (command and code execution).
+ */
+export type RetryPolicy = "idempotent" | "refusal" | "never";
 
-/** HTTP status codes that are safe to retry (transient server errors). */
-function isRetryable(status: number): boolean {
-  return status === 500 || status === 502 || status === 503 || status === 504;
+/** Per-request options for {@link HTTPClient} calls. */
+export interface RequestOptions {
+  /** Retry policy for this request. */
+  retry?: RetryPolicy;
+  /** Request timeout in milliseconds for this request, instead of the configured `requestTimeout`. */
+  timeoutMs?: number;
+}
+
+/** 429 reasons that waiting does not resolve: the account's own sandboxes use its limit. */
+const ACCOUNT_LIMIT_REASONS = new Set(["per_user_sandbox_limit", "per_user_ram_limit"]);
+/** 503 reasons on which the service guarantees the request was not carried out. */
+const REFUSED_503_REASONS = new Set(["node_unavailable", "no_healthy_node"]);
+/** Backoff before the first retry when the service sent no `Retry-After`; doubles per attempt. */
+const BASE_BACKOFF_MS = 250;
+
+/** Whether sending the same request again is safe under `policy`. */
+function isRetryable(policy: RetryPolicy, status: number, reason?: string): boolean {
+  if (policy === "never") return false;
+  if (status === 429) return true;
+  if (policy === "idempotent") return status === 502 || status === 503 || status === 504;
+  return status === 503 && reason !== undefined && REFUSED_503_REASONS.has(reason);
+}
+
+/** Parse a `Retry-After` header (delta seconds or HTTP date) into seconds. */
+export function parseRetryAfter(value: string | null): number | undefined {
+  if (value == null) return undefined;
+  const trimmed = value.trim();
+  if (trimmed === "") return undefined;
+  if (/^\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  const date = Date.parse(trimmed);
+  if (Number.isNaN(date)) return undefined;
+  return Math.max(0, Math.ceil((date - Date.now()) / 1000));
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** Low-level HTTP transport for OmniRun API requests. */
@@ -49,30 +93,89 @@ export class HTTPClient {
     return { ...this.authHeaders, "Content-Type": "application/json" };
   }
 
-  async get<T = any>(path: string, params?: Record<string, string>): Promise<T> {
-    const url = this.buildUrl(path, params);
+  private get maxAttempts(): number {
+    const retry = this.config.retry;
+    if (retry === false) return 1;
+    return Math.max(1, Math.floor(retry?.maxAttempts ?? DEFAULT_RETRY_MAX_ATTEMPTS));
+  }
 
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      const resp = await fetch(url, {
-        method: "GET",
-        headers: this.authHeaders,
-        signal: AbortSignal.timeout(this.config.requestTimeout),
-      });
+  private get maxTotalWaitMs(): number {
+    const retry = this.config.retry;
+    if (retry === false) return 0;
+    return Math.max(0, retry?.maxTotalWaitMs ?? DEFAULT_RETRY_MAX_TOTAL_WAIT_MS);
+  }
 
-      if (isRetryable(resp.status) && attempt < MAX_ATTEMPTS - 1) {
-        // Drain response body before retrying
-        await resp.text();
+  /**
+   * Send a request, retrying it as far as `policy` and the configured bounds
+   * allow. Returns the first successful response; throws a {@link SandboxError}
+   * for the last error response, or the network error itself.
+   */
+  private async request(
+    url: string,
+    policy: RetryPolicy,
+    errorPrefix: string,
+    makeInit: () => RequestInit,
+    timeoutMs?: number,
+  ): Promise<Response> {
+    const maxAttempts = this.maxAttempts;
+    const maxTotalWaitMs = this.maxTotalWaitMs;
+    let waitedMs = 0;
+
+    for (let attempt = 1; ; attempt++) {
+      // The wait before the next attempt, or undefined when this failure is final.
+      const nextWait = (retryAfterSeconds?: number): number | undefined => {
+        if (attempt >= maxAttempts) return undefined;
+        const waitMs =
+          retryAfterSeconds != null
+            ? retryAfterSeconds * 1000
+            : BASE_BACKOFF_MS * 2 ** (attempt - 1);
+        return waitedMs + waitMs <= maxTotalWaitMs ? waitMs : undefined;
+      };
+
+      let resp: Response;
+      try {
+        resp = await fetch(url, {
+          ...makeInit(),
+          signal: AbortSignal.timeout(timeoutMs ?? this.config.requestTimeout),
+        });
+      } catch (err) {
+        // Only a failed connection is retried, and only for idempotent calls:
+        // the request may have reached the service. A timeout is never retried.
+        const waitMs =
+          policy === "idempotent" && err instanceof TypeError ? nextWait() : undefined;
+        if (waitMs === undefined) throw err;
+        await sleep(waitMs);
+        waitedMs += waitMs;
         continue;
       }
 
-      return this.handleWithDecrypt<T>(resp);
-    }
+      if (resp.ok) return resp;
 
-    // Unreachable, but TypeScript needs it
-    throw new SandboxError("max retries exceeded");
+      const error = await this.toError(resp, policy, errorPrefix);
+      const autoRetry =
+        error.retryable && !(error.reason && ACCOUNT_LIMIT_REASONS.has(error.reason));
+      const waitMs = autoRetry ? nextWait(error.retryAfterSeconds) : undefined;
+      if (waitMs === undefined) throw error;
+      await sleep(waitMs);
+      waitedMs += waitMs;
+    }
   }
 
-  async post<T = any>(path: string, body?: any): Promise<T> {
+  async get<T = any>(path: string, params?: Record<string, string>): Promise<T> {
+    const resp = await this.request(this.buildUrl(path, params), "idempotent", "API error", () => ({
+      method: "GET",
+      headers: this.authHeaders,
+    }));
+    return this.handleWithDecrypt<T>(resp);
+  }
+
+  /**
+   * POST a JSON body. By default the request is retried only when the service
+   * refused it without acting on it (`"refusal"`); pass `retry: "idempotent"`
+   * for calls that are safe to repeat and `retry: "never"` for calls that must
+   * not be sent twice.
+   */
+  async post<T = any>(path: string, body?: any, opts?: RequestOptions): Promise<T> {
     let actualBody = body;
     if (this.e2eeKey && body != null) {
       const envelope = await encryptE2EEJSON(this.e2eeKey, body);
@@ -80,65 +183,30 @@ export class HTTPClient {
     }
     const jsonBody = actualBody != null ? JSON.stringify(actualBody) : undefined;
 
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      const resp = await fetch(this.buildUrl(path), {
-        method: "POST",
-        headers: this.jsonHeaders,
-        body: jsonBody,
-        signal: AbortSignal.timeout(this.config.requestTimeout),
-      });
-
-      if (isRetryable(resp.status) && attempt < MAX_ATTEMPTS - 1) {
-        // Drain response body before retrying
-        await resp.text();
-        continue;
-      }
-
-      return this.handleWithDecrypt<T>(resp);
-    }
-
-    // Unreachable, but TypeScript needs it
-    throw new SandboxError("max retries exceeded");
+    const resp = await this.request(
+      this.buildUrl(path),
+      opts?.retry ?? "refusal",
+      "API error",
+      () => ({ method: "POST", headers: this.jsonHeaders, body: jsonBody }),
+      opts?.timeoutMs,
+    );
+    return this.handleWithDecrypt<T>(resp);
   }
 
   async delete(path: string, params?: Record<string, string>): Promise<void> {
-    const url = this.buildUrl(path, params);
-
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      const resp = await fetch(url, {
-        method: "DELETE",
-        headers: this.authHeaders,
-        signal: AbortSignal.timeout(this.config.requestTimeout),
-      });
-
-      if (isRetryable(resp.status) && attempt < MAX_ATTEMPTS - 1) {
-        // Drain response body before retrying
-        await resp.text();
-        continue;
-      }
-
-      if (resp.status === 204) return;
-      if (!resp.ok) {
-        const text = await resp.text();
-        throw new SandboxError(`API error ${resp.status}: ${text}`, resp.status);
-      }
-      return;
-    }
-
-    // Unreachable, but TypeScript needs it
-    throw new SandboxError("max retries exceeded");
+    const resp = await this.request(this.buildUrl(path, params), "idempotent", "API error", () => ({
+      method: "DELETE",
+      headers: this.authHeaders,
+    }));
+    // Drain the body so the connection can be reused.
+    await resp.text();
   }
 
   async download(path: string, params?: Record<string, string>): Promise<Uint8Array> {
-    const url = this.buildUrl(path, params);
-    const resp = await fetch(url, {
+    const resp = await this.request(this.buildUrl(path, params), "idempotent", "Download error", () => ({
       method: "GET",
       headers: { "X-API-Key": this.config.apiKey || "" },
-      signal: AbortSignal.timeout(this.config.requestTimeout),
-    });
-    if (!resp.ok) {
-      throw new SandboxError(`Download error ${resp.status}: ${await resp.text()}`);
-    }
+    }));
     return new Uint8Array(await resp.arrayBuffer());
   }
 
@@ -149,7 +217,7 @@ export class HTTPClient {
       headers: { "X-API-Key": this.config.apiKey || "" },
     });
     if (!resp.ok) {
-      throw new SandboxError(`Download error ${resp.status}: ${await resp.text()}`);
+      throw await this.toError(resp, "idempotent", "Download error");
     }
     if (!resp.body) {
       throw new SandboxError("No response body for stream download");
@@ -158,57 +226,24 @@ export class HTTPClient {
   }
 
   async getWithHeaders<T = any>(path: string, params?: Record<string, string>): Promise<{ data: T; headers: Headers }> {
-    const url = this.buildUrl(path, params);
-
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      const resp = await fetch(url, {
-        method: "GET",
-        headers: this.authHeaders,
-        signal: AbortSignal.timeout(this.config.requestTimeout),
-      });
-
-      if (isRetryable(resp.status) && attempt < MAX_ATTEMPTS - 1) {
-        // Drain response body before retrying
-        await resp.text();
-        continue;
-      }
-
-      const data = await this.handle<T>(resp);
-      return { data, headers: resp.headers };
-    }
-
-    // Unreachable, but TypeScript needs it
-    throw new SandboxError("max retries exceeded");
+    const resp = await this.request(this.buildUrl(path, params), "idempotent", "API error", () => ({
+      method: "GET",
+      headers: this.authHeaders,
+    }));
+    const data = await this.handle<T>(resp);
+    return { data, headers: resp.headers };
   }
 
+  /** Upload a file (multipart). Writing the same file twice is harmless, so this is retried as idempotent. */
   async upload(path: string, filePath: string, content: Uint8Array, filename: string): Promise<any> {
-    const headers: Record<string, string> = {};
-    if (this.config.apiKey) {
-      headers["X-API-Key"] = this.config.apiKey;
-    }
-
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const resp = await this.request(this.buildUrl(path), "idempotent", "API error", () => {
       // Rebuild FormData for each attempt since the body stream is consumed
       const form = new FormData();
       form.append("path", filePath);
       form.append("file", new Blob([content as BlobPart]), filename);
-
-      const resp = await fetch(this.buildUrl(path), {
-        method: "POST",
-        headers,
-        body: form,
-        signal: AbortSignal.timeout(this.config.requestTimeout),
-      });
-
-      if (isRetryable(resp.status) && attempt < MAX_ATTEMPTS - 1) {
-        await resp.text();
-        continue;
-      }
-
-      return this.handle(resp);
-    }
-
-    throw new SandboxError("max retries exceeded");
+      return { method: "POST", headers: this.authHeaders, body: form };
+    });
+    return this.handle(resp);
   }
 
   async *streamSSE(path: string, params?: Record<string, string>): AsyncGenerator<StreamEvent> {
@@ -272,8 +307,7 @@ export class HTTPClient {
 
   private async handle<T>(resp: Response): Promise<T> {
     if (!resp.ok) {
-      const msg = await this.errorMessage(resp);
-      throw new SandboxError(`API error ${resp.status}: ${msg}`, resp.status);
+      throw await this.toError(resp, "never", "API error");
     }
 
     if (resp.status === 204) {
@@ -298,7 +332,8 @@ export class HTTPClient {
 
   private async *parseSSE(resp: Response): AsyncGenerator<StreamEvent> {
     if (!resp.ok) {
-      throw new StreamError(`Stream error ${resp.status}: ${await this.errorMessage(resp)}`);
+      const { message, info } = await this.errorInfo(resp, "never");
+      throw new StreamError(`Stream error ${resp.status}: ${message}`, resp.status, info);
     }
 
     const reader = resp.body?.getReader();
@@ -331,21 +366,45 @@ export class HTTPClient {
     }
   }
 
-  private async errorMessage(resp: Response): Promise<string> {
+  /** Build the {@link SandboxError} for an error response. */
+  private async toError(resp: Response, policy: RetryPolicy, prefix: string): Promise<SandboxError> {
+    const { message, info } = await this.errorInfo(resp, policy);
+    return new SandboxError(`${prefix} ${resp.status}: ${message}`, resp.status, info);
+  }
+
+  /** Read the message, `reason`, `detail` and `Retry-After` of an error response. */
+  private async errorInfo(
+    resp: Response,
+    policy: RetryPolicy,
+  ): Promise<{ message: string; info: SandboxErrorInfo }> {
     const raw = await resp.text();
-    if (!raw) return "request failed";
+    let message = raw || "request failed";
+    let reason: string | undefined;
+    let detail: string | undefined;
 
     try {
       const parsed = JSON.parse(raw);
-      if (typeof parsed === "string") return parsed;
-      if (parsed && typeof parsed === "object") {
+      if (typeof parsed === "string") {
+        message = parsed;
+      } else if (parsed && typeof parsed === "object") {
         const obj = parsed as Record<string, unknown>;
-        if (typeof obj.message === "string") return obj.message;
-        if (typeof obj.error === "string") return obj.error;
+        if (typeof obj.message === "string") message = obj.message;
+        else if (typeof obj.error === "string") message = obj.error;
+        if (typeof obj.reason === "string") reason = obj.reason;
+        if (typeof obj.detail === "string") detail = obj.detail;
       }
-      return raw;
     } catch {
-      return raw;
+      // Not JSON: keep the raw text.
     }
+
+    return {
+      message,
+      info: {
+        reason,
+        detail,
+        retryAfterSeconds: parseRetryAfter(resp.headers.get("retry-after")),
+        retryable: isRetryable(policy, resp.status, reason),
+      },
+    };
   }
 }

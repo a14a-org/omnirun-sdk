@@ -60,7 +60,9 @@ export class Filesystem {
   ): Promise<EntryInfo | EntryInfo[]> {
     // Batch write
     if (Array.isArray(pathOrEntries)) {
-      const data = await this.client.post<any[]>(`${this.baseUrl}/batch`, pathOrEntries);
+      const data = await this.client.post<any[]>(`${this.baseUrl}/batch`, pathOrEntries, {
+        retry: "idempotent",
+      });
       return data.map((r) => ({
         name: r.name ?? "",
         path: r.path ?? "",
@@ -87,7 +89,7 @@ export class Filesystem {
     // Text write
     const body: Record<string, any> = { path, content: content ?? "" };
     if (writeOpts?.user) body.user = writeOpts.user;
-    const data = await this.client.post<any>(this.baseUrl, body);
+    const data = await this.client.post<any>(this.baseUrl, body, { retry: "idempotent" });
     return {
       name: path.split("/").pop() || "",
       path: data.path ?? path,
@@ -152,7 +154,7 @@ export class Filesystem {
   async makeDir(path: string, opts?: FileWriteOptions): Promise<void> {
     const body: Record<string, any> = { path };
     if (opts?.user) body.user = opts.user;
-    await this.client.post(`${this.baseUrl}/mkdir`, body);
+    await this.client.post(`${this.baseUrl}/mkdir`, body, { retry: "idempotent" });
   }
 
   watchDir(path: string, opts?: { recursive?: boolean }): WatchHandle {

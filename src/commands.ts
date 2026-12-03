@@ -21,6 +21,21 @@ function parseProcessInfo(p: any): ProcessInfo {
   };
 }
 
+/** Default command timeout in seconds, and the service's maximum. */
+const DEFAULT_COMMAND_TIMEOUT_S = 60;
+const MAX_COMMAND_TIMEOUT_S = 3600;
+/** Margin on top of the command timeout before the HTTP request gives up. */
+const COMMAND_REQUEST_MARGIN_MS = 15_000;
+
+/** HTTP request timeout (ms) for a blocking command with the given timeout (s). */
+export function commandRequestTimeoutMs(timeoutSeconds?: number): number {
+  const seconds =
+    timeoutSeconds != null && timeoutSeconds > 0
+      ? Math.min(timeoutSeconds, MAX_COMMAND_TIMEOUT_S)
+      : DEFAULT_COMMAND_TIMEOUT_S;
+  return seconds * 1000 + COMMAND_REQUEST_MARGIN_MS;
+}
+
 /** Command execution namespace for a single sandbox. */
 export class Commands {
   private sandboxId: string;
@@ -35,6 +50,14 @@ export class Commands {
     return `/sandboxes/${this.sandboxId}/commands`;
   }
 
+  /**
+   * Run a shell command. A blocking call waits for the command for as long as
+   * its `timeout` allows (default 60 s, at most 3600 s) plus a margin.
+   *
+   * The request is never retried automatically: after a `502
+   * node_connection_lost` the command may have run. Check the sandbox before
+   * running it again.
+   */
   async run(cmd: string, opts?: RunCommandOptions): Promise<CommandResult>;
   async run(
     cmd: string,
@@ -46,22 +69,24 @@ export class Commands {
   ): Promise<CommandResult | CommandHandle> {
     const body: Record<string, any> = {
       command: cmd,
-      timeout: opts?.timeout ?? 60,
+      timeout: opts?.timeout ?? DEFAULT_COMMAND_TIMEOUT_S,
     };
+    // Starting a process is not idempotent: never re-send it.
+    const startOpts = { retry: "never" as const, timeoutMs: opts?.requestTimeout };
     if (opts?.cwd) body.cwd = opts.cwd;
     if (opts?.envs) body.envs = opts.envs;
     if (opts?.user) body.user = opts.user;
 
     if (opts?.background) {
       body.background = true;
-      const data = await this.client.post<{ pid: number }>(this.baseUrl, body);
+      const data = await this.client.post<{ pid: number }>(this.baseUrl, body, startOpts);
       return new CommandHandle(data.pid, this.sandboxId, this.client);
     }
 
     // Streaming via callbacks
     if (opts?.onStdout || opts?.onStderr) {
       body.background = true;
-      const data = await this.client.post<{ pid: number }>(this.baseUrl, body);
+      const data = await this.client.post<{ pid: number }>(this.baseUrl, body, startOpts);
       const handle = new CommandHandle(data.pid, this.sandboxId, this.client);
       const result = await handle.stream({
         onStdout: opts.onStdout,
@@ -81,8 +106,12 @@ export class Commands {
     const data = await this.client.post<{
       stdout: string;
       stderr: string;
-      exit_code: number;
-    }>(this.baseUrl, body);
+      exit_code?: number;
+      exitCode?: number;
+    }>(this.baseUrl, body, {
+      retry: "never",
+      timeoutMs: opts?.requestTimeout ?? commandRequestTimeoutMs(opts?.timeout),
+    });
     const result = makeCommandResult(data);
     if (result.exitCode !== 0) {
       throw new CommandExitException(
@@ -110,7 +139,7 @@ export class Commands {
   }
 
   async sendStdin(pid: number, data: string): Promise<void> {
-    await this.client.post(`${this.baseUrl}/${pid}/stdin`, { data });
+    await this.client.post(`${this.baseUrl}/${pid}/stdin`, { data }, { retry: "never" });
   }
 
   connect(pid: number): CommandHandle {
